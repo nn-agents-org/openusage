@@ -405,46 +405,126 @@ def probe_claude_cached():
         }
     return None
 
-def probe_claude(at):
-    headers = {"Authorization":"Bearer "+at.strip(), "Accept":"application/json", "Content-Type":"application/json", "anthropic-beta":"oauth-2025-04-20", "User-Agent":"claude-cli/2.1.294 (external, cli)"}
-    st, body, _ = http("GET","https://api.anthropic.com/api/oauth/usage", headers)
-    raw = body.decode(errors="replace")
-    try: j = json.loads(raw)
-    except Exception: j = None
+def _parse_claude_reset(text):
+    """Parse a reset phrase like 'Nov 26 at 7:59pm (Europe/Belgrade)' into epoch seconds."""
+    if not text:
+        return None
+    import datetime, re
+    m = re.search(r"\(([^)]+)\)", text)
+    tzname = m.group(1).strip() if m else None
+    core = text.split("(")[0].strip()
+    # inject a year: prefer current year, roll over if the date is already in the past
+    now = datetime.datetime.now(datetime.timezone.utc)
+    year = now.year
+    core_y = re.sub(r"^([A-Za-z]{3}\s+\d{1,2})", r"\1 " + str(year), core)
+    dt = None
+    for fmt in ("%b %d %Y at %I:%M%p", "%b %d %Y at %I%p", "%b %d %Y at %I:%M %p", "%b %d %Y at %I %p"):
+        try:
+            dt = datetime.datetime.strptime(core_y, fmt)
+            break
+        except Exception:
+            dt = None
+    if dt is None:
+        # retry next year
+        core_y2 = re.sub(r"^([A-Za-z]{3}\s+\d{1,2})", r"\1 " + str(year + 1), core)
+        for fmt in ("%b %d %Y at %I:%M%p", "%b %d %Y at %I%p", "%b %d %Y at %I:%M %p", "%b %d %Y at %I %p"):
+            try:
+                dt = datetime.datetime.strptime(core_y2, fmt)
+                break
+            except Exception:
+                dt = None
+    if dt is None:
+        return None
+    # if date in past by more than a day, bump year
+    try:
+        if tzname:
+            from zoneinfo import ZoneInfo
+            dt = dt.replace(tzinfo=ZoneInfo(tzname))
+        else:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+    except Exception:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    if dt.timestamp() < (now.timestamp() - 86400):
+        dt = dt.replace(year=dt.year + 1)
+    return dt.timestamp()
+
+def probe_claude(at=None):
+    # Claude Code exposes its limits through the /usage slash command. Invoke the CLI
+    # instead of the Anthropic usage API, and parse the (plain text) result.
+    CLAUDE_JSON_SCHEMA = (
+        '{"type":"object","properties":{'
+        '"session_used_percent":{"type":"number"},'
+        '"session_resets":{"type":"string"},'
+        '"weekly_used_percent":{"type":"number"},'
+        '"weekly_resets":{"type":"string"}'
+        '}}'
+    )
+    cmd = ["claude", "-p", "/usage", "--output-format", "json", "--json-schema", CLAUDE_JSON_SCHEMA]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=os.path.expanduser("~"))
+    except Exception as e:
+        return {"provider": "claude", "status": 1, "remaining_percent": None, "entries": [], "raw": str(e)}
+
+    status = res.returncode if res.returncode != 0 else 200
+    payload = None
+    try:
+        payload = json.loads(res.stdout)
+    except Exception:
+        payload = None
+
+    # structured output (if the CLI ever honours the schema) takes priority
+    structured = None
+    result_text = ""
+    if isinstance(payload, dict):
+        if isinstance(payload.get("structured_output"), dict):
+            structured = payload["structured_output"]
+        result_text = payload.get("result") or ""
+    if not result_text:
+        result_text = (res.stdout or "").strip() or (res.stderr or "").strip()
+
     entries = []
-    remaining = None
     utils = []
-    if j:
-        # session
-        fh = j.get("five_hour")
-        if isinstance(fh,dict) and isinstance(fh.get("utilization"),(int,float)):
-            left = 100 - fh["utilization"]
-            reset = to_epoch(fh.get("resets_at"))
-            entries.append({"provider":"claude","model":"claude","limit_left":left,"limit_reset_in_sec": int(max(0,(reset or now_epoch())-now_epoch())) if reset else None})
-            utils.append(fh["utilization"])
-        # sonnet weekly scoped
-        ss = j.get("seven_day_sonnet")
-        if isinstance(ss,dict) and isinstance(ss.get("utilization"),(int,float)):
-            left = 100 - ss["utilization"]
-            reset = to_epoch(ss.get("resets_at"))
-            entries.append({"provider":"claude","model":"claude-sonnet","limit_left":left,"limit_reset_in_sec": int(max(0,(reset or now_epoch())-now_epoch())) if reset else None})
-            utils.append(ss["utilization"])
-        # scoped limits (fable etc.)
-        for lim in j.get("limits",[]) or []:
-            if not isinstance(lim,dict): continue
-            if lim.get("kind") != "weekly_scoped": continue
-            scope = lim.get("scope") or {}
-            model = (scope.get("model") or {}).get("display_name")
-            if not model: continue
-            pct = lim.get("percent")
-            if not isinstance(pct,(int,float)): continue
-            left = 100 - pct
-            reset = to_epoch(lim.get("resets_at"))
-            entries.append({"provider":"claude","model":model.lower().replace(" ","-"),"limit_left":left,"limit_reset_in_sec": int(max(0,(reset or now_epoch())-now_epoch())) if reset else None})
-            utils.append(pct)
-        if utils:
-            remaining = 100 - max(utils)
-    return {"provider":"claude","status":st,"remaining_percent":remaining,"entries":entries,"raw":j if j is not None else raw}
+    session_pct = None
+    session_reset = None
+    weekly_pct = None
+    weekly_reset = None
+
+    if structured:
+        session_pct = structured.get("session_used_percent")
+        session_reset = structured.get("session_resets")
+        weekly_pct = structured.get("weekly_used_percent")
+        weekly_reset = structured.get("weekly_resets")
+    else:
+        import re
+        m = re.search(r"Current session:\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*used\s*[^\n]*?resets\s*(.+)", result_text)
+        if m:
+            try: session_pct = float(m.group(1))
+            except Exception: session_pct = None
+            session_reset = m.group(2).strip()
+        m = re.search(r"Current week \(all models\):\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*used\s*[^\n]*?resets\s*(.+)", result_text)
+        if m:
+            try: weekly_pct = float(m.group(1))
+            except Exception: weekly_pct = None
+            weekly_reset = m.group(2).strip()
+
+    if isinstance(session_pct, (int, float)):
+        left = 100 - float(session_pct)
+        reset = _parse_claude_reset(session_reset) if isinstance(session_reset, str) else None
+        entries.append({"provider": "claude", "model": "claude", "limit_left": left,
+                        "limit_reset_in_sec": int(max(0, (reset or now_epoch()) - now_epoch())) if reset else None})
+        utils.append(float(session_pct))
+    if isinstance(weekly_pct, (int, float)):
+        left = 100 - float(weekly_pct)
+        reset = _parse_claude_reset(weekly_reset) if isinstance(weekly_reset, str) else None
+        entries.append({"provider": "claude", "model": "claude-sonnet", "limit_left": left,
+                        "limit_reset_in_sec": int(max(0, (reset or now_epoch()) - now_epoch())) if reset else None})
+        utils.append(float(weekly_pct))
+
+    remaining = (100 - max(utils)) if utils else None
+    if status == 200 and not entries:
+        status = 1
+    raw_out = structured if structured is not None else (result_text.strip() or (res.stderr or "").strip())
+    return {"provider": "claude", "status": status, "remaining_percent": remaining, "entries": entries, "raw": raw_out}
 
 # Antigravity quota summary: production can return untouched Gemini windows; the daily
 # endpoint has the active counters. Read daily first, and only fall back to production for
@@ -602,16 +682,8 @@ def main():
             if new: r = probe_codex(new, aid)
         results.append(r)
 
-    # Claude
-    at, rt, src = claude_token()
-    r_claude = None
-    if at:
-        r_claude = probe_claude(at)
-    if (not r_claude or r_claude["status"] not in (200,201)) and rt:
-        new_at, new_rt = refresh_claude(rt)
-        if new_at:
-            r_claude = probe_claude(new_at)
-            save_claude_token(src, new_at, new_rt)
+    # Claude (via claude CLI /usage)
+    r_claude = probe_claude()
     if not r_claude or r_claude["status"] not in (200, 201):
         cached_r = probe_claude_cached()
         if cached_r:
