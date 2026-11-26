@@ -5,7 +5,7 @@ Port of the network part of OpenUsage's providers. Tokens come from each agent's
 own config files (plus Claude's macOS Keychain item) or *_ACCESS_TOKEN overrides;
 refreshed tokens are written back to the file they came from.
 """
-import argparse, json, os, sys, time, urllib.request, urllib.parse
+import argparse, json, os, subprocess, sys, time, urllib.request, urllib.parse
 
 def http(method, url, headers=None, body=None, timeout=15):
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
@@ -486,81 +486,84 @@ def _ag_complete(j):
     return all(bid in usable for bid in AG_KNOWN_BUCKETS)
 
 def _ag_entry(model, frac, b):
-    reset = to_epoch(b.get("resetTime"))
+    reset = to_epoch(b.get("resetTime") if "resetTime" in b else b.get("reset_time"))
     return {
         "provider":"antigravity","model":model,
         "limit_left": max(0.0, min(1.0, frac))*100,
         "limit_reset_in_sec": int(max(0,(reset or now_epoch())-now_epoch())) if reset else None,
     }
 
-def probe_antigravity(at):
-    headers = {"Authorization":"Bearer "+at, "Accept":"application/json", "Content-Type":"application/json", "User-Agent":_ag_user_agent()}
-    bodies = []
-    status = 0
-    last_raw = ""
-    for index, url in enumerate(AG_QUOTA_URLS):
-        st, body, _ = http("POST", url, headers, b"{}")
-        status = st
-        raw = body.decode(errors="replace")
-        try: j = json.loads(raw)
-        except Exception: j = None
-        if j is None:
-            last_raw = raw
-            continue
-        if st//100 != 2:
-            last_raw = raw
-            continue
-        bodies.append(j)
-        if index == 0 and _ag_complete(j):
-            break
+def probe_antigravity(at=None):
+    # Antigravity usage is read from its own CLI instead of the quota API. The CLI's
+    # JSON output keeps the structured quota groups and discards the surrounding prose.
+    agy = os.environ.get("AGY_BIN", "agy")
+    try:
+        res = subprocess.run(
+            [agy, "--print", "/usage", "--output-format", "json"],
+            capture_output=True, text=True,
+        )
+    except Exception as e:
+        return {"provider": "antigravity", "status": 1, "remaining_percent": None, "entries": [], "raw": str(e)}
+
+    status = res.returncode if res.returncode != 0 else 200
+    payload = None
+    try:
+        payload = json.loads(res.stdout)
+    except Exception:
+        payload = None
+
+    groups = []
+    command_data = None
+    cli_status = None
+    if isinstance(payload, dict):
+        cli_status = payload.get("status")
+        command = payload.get("command")
+        if isinstance(command, dict) and isinstance(command.get("data"), dict):
+            command_data = command["data"]
+            groups = command_data.get("groups") or []
+        elif isinstance(payload.get("groups"), list):
+            groups = payload.get("groups")
+    if not isinstance(groups, list):
+        groups = []
+
     entries = []
-    remaining = None
     fracs = []
-    if bodies:
-        # pool buckets first-wins across responses, like AntigravityUsageMapper
-        pooled = {}
-        for j in bodies:
-            for g in _ag_groups(j):
-                if not isinstance(g, dict) or g.get("displayName") == AG_ARGON_GROUP: continue
-                for b in (g.get("buckets") or []):
-                    if not isinstance(b, dict): continue
-                    bid = b.get("bucketId")
-                    frac = b.get("remainingFraction")
-                    if not bid or not isinstance(frac,(int,float)) or bid in pooled:
-                        continue
-                    pooled[bid] = (frac, b)
-        for bid, model in AG_KNOWN_BUCKETS.items():
-            if bid not in pooled: continue
-            frac, b = pooled[bid]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_name = group.get("name") or group.get("displayName")
+        buckets = group.get("buckets") if isinstance(group.get("buckets"), list) else []
+        # Antigravity's Argon quota is deprecated and is no longer reported.
+        if isinstance(group_name, str) and "argon" in group_name.lower():
+            continue
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            bid = b.get("id") or b.get("bucketId")
+            if isinstance(bid, str) and "argon" in bid.lower():
+                continue
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                frac = b.get("remainingFraction")
+            if not isinstance(frac, (int, float)) or isinstance(frac, bool):
+                continue
+            frac = min(1.0, max(0.0, float(frac)))
+            if bid in AG_KNOWN_BUCKETS:
+                model = AG_KNOWN_BUCKETS[bid]
+            elif bid is None:
+                model = "unknown"
+            else:
+                model = str(bid).strip().lower().replace(" ", "-").replace("_", "-")
             entries.append(_ag_entry(model, frac, b))
-            fracs.append(min(1.0, max(0.0, frac)))
-        # unknown buckets (new model quotas, e.g. a future Hydrogen group) still surface
-        for bid, (frac, b) in pooled.items():
-            if bid in AG_KNOWN_BUCKETS: continue
-            model = str(bid).strip().lower().replace("_","-")
-            entries.append(_ag_entry(model, frac, b))
-            fracs.append(min(1.0, max(0.0, frac)))
-        # the separate Argon weekly quota: only an unambiguous single weekly bucket counts
-        for j in bodies:
-            weekly = []
-            for g in _ag_groups(j):
-                if not isinstance(g, dict) or g.get("displayName") != AG_ARGON_GROUP: continue
-                for b in (g.get("buckets") or []):
-                    if not isinstance(b, dict) or b.get("window") != "weekly": continue
-                    if b.get("disabled") is True: continue
-                    if not isinstance(b.get("remainingFraction"), (int,float)): continue
-                    if b.get("bucketId") in AG_KNOWN_BUCKETS: continue
-                    weekly.append(b)
-            if len(weekly) == 1:
-                entries.append(_ag_entry("gemini-argon", weekly[0]["remainingFraction"], weekly[0]))
-                fracs.append(min(1.0, max(0.0, weekly[0]["remainingFraction"])))
-                break
-        if fracs:
-            remaining = min(fracs)*100
-    raw_out = bodies[0] if len(bodies) == 1 else bodies
-    if not bodies:
-        raw_out = last_raw
-    return {"provider":"antigravity","status":status,"remaining_percent":remaining,"entries":entries,"raw":raw_out}
+            fracs.append(frac)
+
+    remaining = min(fracs) * 100 if fracs else None
+    if status == 200 and cli_status not in (None, "SUCCESS", "OK"):
+        status = 1
+    if status == 200 and not groups and not entries:
+        status = 1
+    raw_out = command_data if command_data is not None else ((res.stdout or "").strip() or (res.stderr or "").strip())
+    return {"provider": "antigravity", "status": status, "remaining_percent": remaining, "entries": entries, "raw": raw_out}
 
 def probe_opencode(at):
     headers = {"Authorization":"Bearer "+at, "Accept":"application/json"}
@@ -617,17 +620,8 @@ def main():
         results.append(r_claude)
 
     # Antigravity
-    at, rt, src = antigravity_token()
-    r_ag = None
-    if at:
-        r_ag = probe_antigravity(at)
-    if (not r_ag or r_ag["status"] not in (200,201)) and rt:
-        new = refresh_ag(rt)
-        if new:
-            r_ag = probe_antigravity(new)
-            save_ag_token(src, new, rt)
-    if r_ag:
-        results.append(r_ag)
+    r_ag = probe_antigravity()
+    results.append(r_ag)
 
     # OpenCode Go
     at, _src = opencode_token()
